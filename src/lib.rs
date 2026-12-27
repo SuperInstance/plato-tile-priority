@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! plato-tile-priority — Priority queue for PLATO tiles with deadband P0/P1/P2 ordering
 //!
 //! Implements Oracle1's Deadband Protocol as a priority queue:
@@ -193,9 +194,7 @@ impl TilePriorityQueue {
                     Priority::P2 => 2,
                 };
                 self.queues[idx].push(tile);
-                if new_priority == Priority::P0 {
-                    self.p0_active = true;
-                }
+                self.p0_active = !self.queues[0].is_empty();
                 self.stats.reprioritized += 1;
                 return true;
             }
@@ -211,7 +210,7 @@ impl TilePriorityQueue {
             Priority::P2 => 2,
         };
         let tiles: Vec<PrioritizedTile> = std::mem::take(&mut self.queues[idx]);
-        if priority == Priority::P0 && tiles.is_empty() {
+        if priority == Priority::P0 {
             self.p0_active = false;
         }
         tiles
