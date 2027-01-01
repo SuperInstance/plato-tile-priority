@@ -4,6 +4,11 @@
 //! P0 (rocks/negatives) always first, P1 (channels) next, P2 (optimize) last.
 //! Within each level, FIFO ordering by insertion (`dequeue`), or highest urgency
 //! first (`dequeue_urgent`). P2 is served only when P0 and P1 are empty.
+//!
+//! The queue contents decide the levels: there is no separate "P0 active"
+//! flag, so emptying P0 by `reprioritize` or `drain_level` releases the
+//! waiting P2 tiles immediately.
+#![doc = include_str!("../README.md")]
 
 use std::collections::VecDeque;
 
