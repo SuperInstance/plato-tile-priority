@@ -1,9 +1,16 @@
-#![doc = include_str!("../README.md")]
 //! plato-tile-priority — Priority queue for PLATO tiles with deadband P0/P1/P2 ordering
 //!
 //! Implements Oracle1's Deadband Protocol as a priority queue:
 //! P0 (rocks/negatives) always first, P1 (channels) next, P2 (optimize) last.
-//! Within each level, FIFO ordering. Urgency override for critical tiles.
+//! Within each level, FIFO ordering by insertion (`dequeue`), or highest urgency
+//! first (`dequeue_urgent`). P2 is served only when P0 and P1 are empty.
+//!
+//! The queue contents decide the levels: there is no separate "P0 active"
+//! flag, so emptying P0 by `reprioritize` or `drain_level` releases the
+//! waiting P2 tiles immediately.
+#![doc = include_str!("../README.md")]
+
+use std::collections::VecDeque;
 
 /// Deadband priority level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -44,25 +51,23 @@ pub struct QueueStats {
     pub p0_processed: u64,
     pub p1_processed: u64,
     pub p2_processed: u64,
-    pub skipped_p2: u64, // skipped because P0/P1 pending
+    pub skipped_p2: u64, // tiles served from P0/P1 while a P2 tile was waiting
     pub reprioritized: u64,
 }
 
 /// Deadband priority queue. P0 tiles always dequeue first.
 pub struct TilePriorityQueue {
-    queues: [Vec<PrioritizedTile>; 3], // index 0=P0, 1=P1, 2=P2
+    queues: [VecDeque<PrioritizedTile>; 3], // index 0=P0, 1=P1, 2=P2; each in sequence order
     sequence: u64,
     stats: QueueStats,
-    p0_active: bool,
 }
 
 impl TilePriorityQueue {
     pub fn new() -> Self {
         Self {
-            queues: [Vec::new(), Vec::new(), Vec::new()],
+            queues: Default::default(),
             sequence: 0,
             stats: QueueStats::default(),
-            p0_active: false,
         }
     }
 
@@ -86,134 +91,71 @@ impl TilePriorityQueue {
             domain: domain.to_string(),
         };
         self.sequence += 1;
-        let idx = match priority {
-            Priority::P0 => 0,
-            Priority::P1 => 1,
-            Priority::P2 => 2,
-        };
-        self.queues[idx].push(tile);
-        if priority == Priority::P0 {
-            self.p0_active = true;
-        }
+        self.queues[priority as usize].push_back(tile);
         self.stats.enqueued += 1;
     }
 
-    /// Dequeue highest-priority tile. Respects deadband: never skips P0 for P2.
+    /// Dequeue the oldest tile of the highest non-empty level.
     pub fn dequeue(&mut self) -> Option<PrioritizedTile> {
-        // P0 first
-        if !self.queues[0].is_empty() {
-            let tile = self.queues[0].remove(0);
-            self.stats.dequeued += 1;
-            self.stats.p0_processed += 1;
-            if self.queues[0].is_empty() {
-                self.p0_active = false;
-            }
-            return Some(tile);
-        }
-        // P1 next
-        if !self.queues[1].is_empty() {
-            let tile = self.queues[1].remove(0);
-            self.stats.dequeued += 1;
-            self.stats.p1_processed += 1;
-            return Some(tile);
-        }
-        // P2 only if no P0 active
-        if !self.queues[2].is_empty() && !self.p0_active {
-            let tile = self.queues[2].remove(0);
-            self.stats.dequeued += 1;
-            self.stats.p2_processed += 1;
-            return Some(tile);
-        }
-        None
+        let level = self.queues.iter().position(|q| !q.is_empty())?;
+        let tile = self.queues[level].pop_front()?;
+        self.count(level);
+        Some(tile)
     }
 
-    /// Dequeue with urgency sorting within priority level.
+    /// Dequeue the most urgent tile of the highest non-empty level (oldest on ties).
     pub fn dequeue_urgent(&mut self) -> Option<PrioritizedTile> {
-        for level in 0..3 {
-            if self.queues[level].is_empty() {
-                continue;
-            }
-            if level == 2 && self.p0_active {
-                self.stats.skipped_p2 += 1;
-                continue;
-            }
-            // Find highest urgency
-            let mut best = 0;
-            for i in 1..self.queues[level].len() {
-                if self.queues[level][i].urgency > self.queues[level][best].urgency
-                    || (self.queues[level][i].urgency == self.queues[level][best].urgency
-                        && self.queues[level][i].sequence < self.queues[level][best].sequence)
-                {
-                    best = i;
-                }
-            }
-            let tile = self.queues[level].remove(best);
-            self.stats.dequeued += 1;
-            match level {
-                0 => {
-                    self.stats.p0_processed += 1;
-                    if self.queues[0].is_empty() {
-                        self.p0_active = false;
-                    }
-                }
-                1 => {
-                    self.stats.p1_processed += 1;
-                }
-                _ => {
-                    self.stats.p2_processed += 1;
-                }
-            }
-            return Some(tile);
-        }
-        None
+        let level = self.queues.iter().position(|q| !q.is_empty())?;
+        let best = self.queues[level]
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, t)| (std::cmp::Reverse(t.urgency), t.sequence))?
+            .0;
+        let tile = self.queues[level].remove(best)?;
+        self.count(level);
+        Some(tile)
     }
 
-    /// Peek at next tile without removing.
+    fn count(&mut self, level: usize) {
+        self.stats.dequeued += 1;
+        match level {
+            0 => self.stats.p0_processed += 1,
+            1 => self.stats.p1_processed += 1,
+            _ => self.stats.p2_processed += 1,
+        }
+        if level < 2 && !self.queues[2].is_empty() {
+            self.stats.skipped_p2 += 1;
+        }
+    }
+
+    /// Peek at the tile `dequeue` would return.
     pub fn peek(&self) -> Option<&PrioritizedTile> {
-        if !self.queues[0].is_empty() {
-            return self.queues[0].first();
-        }
-        if !self.queues[1].is_empty() {
-            return self.queues[1].first();
-        }
-        if !self.queues[2].is_empty() && !self.p0_active {
-            return self.queues[2].first();
-        }
-        None
+        self.queues.iter().find_map(|q| q.front())
     }
 
-    /// Reprioritize a tile (e.g., escalate P2 to P0).
+    /// Move the first tile with this id (searching P0, then P1, then P2) to another
+    /// level. It keeps its place in insertion order.
     pub fn reprioritize(&mut self, id: &str, new_priority: Priority) -> bool {
         for level in 0..3 {
-            if let Some(pos) = self.queues[level].iter().position(|t| t.id == id) {
-                let mut tile = self.queues[level].remove(pos);
-                tile.priority = new_priority;
-                let idx = match new_priority {
-                    Priority::P0 => 0,
-                    Priority::P1 => 1,
-                    Priority::P2 => 2,
-                };
-                self.queues[idx].push(tile);
-                self.p0_active = !self.queues[0].is_empty();
-                self.stats.reprioritized += 1;
-                return true;
-            }
+            let Some(pos) = self.queues[level].iter().position(|t| t.id == id) else {
+                continue;
+            };
+            let Some(mut tile) = self.queues[level].remove(pos) else {
+                return false;
+            };
+            tile.priority = new_priority;
+            let target = &mut self.queues[new_priority as usize];
+            let at = target.partition_point(|t| t.sequence < tile.sequence);
+            target.insert(at, tile);
+            self.stats.reprioritized += 1;
+            return true;
         }
         false
     }
 
     /// Drain all tiles at a specific priority level.
     pub fn drain_level(&mut self, priority: Priority) -> Vec<PrioritizedTile> {
-        let idx = match priority {
-            Priority::P0 => 0,
-            Priority::P1 => 1,
-            Priority::P2 => 2,
-        };
-        let tiles: Vec<PrioritizedTile> = std::mem::take(&mut self.queues[idx]);
-        if priority == Priority::P0 {
-            self.p0_active = false;
-        }
-        tiles
+        std::mem::take(&mut self.queues[priority as usize]).into()
     }
 
     /// Queue sizes per priority level.
@@ -325,8 +267,7 @@ mod tests {
     fn test_p2_skipped_when_p0_active() {
         let mut q = TilePriorityQueue::new();
         q.enqueue("p0", "Q", "A", Priority::P0, 0, "test");
-        // P0 active flag set — dequeue returns P0 only
-        // After P0 drained, p0_active = false, P2 can proceed
+        // After P0 is emptied, P2 can proceed
         assert_eq!(q.dequeue().unwrap().id, "p0");
         // Now add P2
         q.enqueue("p2", "Q", "A", Priority::P2, 0, "test");

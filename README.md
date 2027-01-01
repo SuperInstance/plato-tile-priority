@@ -7,7 +7,7 @@ Starvation of P2 under steady P0/P1 load is the design, not a bug.
 
 ```toml
 [dependencies]
-plato-tile-priority = "0.1.1"
+plato-tile-priority = "0.2.0"
 ```
 
 ## Why it exists
@@ -17,11 +17,32 @@ and the rest is improvement? The deadband protocol answers: hazards
 first, channels next, optimisation only when nothing above it is
 pending. This crate is that ordering as a queue. It is not a scheduler
 (no time, no preemption, no fairness/aging), not a heap (three FIFO
-vectors), and it stores tile-shaped records (`id`, `question`,
+queues), and it stores tile-shaped records (`id`, `question`,
 `answer`, `domain`) rather than the `Tile` type of
 [plato-tile-core](https://github.com/SuperInstance/plato-tile-core).
 Earlier documentation cited a "72 crates" framework count; stale,
 removed.
+
+## Corrections in the 0.2 line
+
+The 0.2.0 line changes three behaviours; each is pinned by a test in
+`tests/model.rs`:
+
+1. **The "P0 active" flag is gone.** The queue contents decide the
+   levels. Before, a separate `p0_active` flag mirrored "the P0 queue
+   is non-empty" and additionally gated P2, and it was left set when
+   `reprioritize` moved the last P0 tile away or `drain_level(P0)`
+   emptied the level. Every P2 tile was then stranded for good: the
+   queue reported P2 tiles it would never serve.
+2. **A reprioritized tile keeps its place in insertion order.** Before,
+   it was pushed to the back of its new level, so `dequeue` and
+   `dequeue_urgent` could disagree about which tile comes next. Now
+   the moved tile is re-inserted at its original sequence position.
+3. **`skipped_p2` counts something.** Before, only `dequeue_urgent`
+   incremented it, and it counted a skip without recording that a P2
+   tile was waiting. Now every tile served from P0/P1 while a P2 tile
+   was waiting counts as one skip, for `dequeue` as well as
+   `dequeue_urgent`.
 
 ## Theory
 
@@ -30,27 +51,26 @@ order; `Default` is P2). `dequeue()` returns the oldest tile of the
 highest non-empty level, ignoring urgency. `dequeue_urgent()` returns,
 within the highest non-empty level, the tile with greatest `urgency`,
 ties broken by insertion sequence — so `peek()` (oldest of highest
-level) does not necessarily predict `dequeue_urgent()`. A `p0_active`
-flag mirrors "P0 queue non-empty" and additionally gates P2: while it
-is set, P2 tiles are not dequeued even if P0 and P1 are momentarily
-empty at the call. Regression history: `drain_level(P0)` once failed to
-clear that flag, stranding every P2 tile forever; `reprioritize` out of
-P0 had the same defect. Both are fixed and pinned. Other pinned
-semantics: duplicate ids are allowed and `reprioritize(id, _)` moves
-the first match (searching P0, then P1, then P2), to the back of its
-new level, counting even a same-level move; `drain_level` returns a
-whole level in FIFO order but does not update dequeue statistics;
-statistics count dequeues by level, reprioritizations, and P2 skips
-(only `dequeue_urgent` increments `skipped_p2`). Costs: `dequeue` is
-O(level size) (`Vec::remove(0)`), `dequeue_urgent` O(level size),
-`enqueue` amortised O(1).
+level) does not necessarily predict `dequeue_urgent()`. P2 is served
+only when P0 and P1 are empty, and "empty" is decided by the queue
+contents alone.
+
+Other pinned semantics: duplicate ids are allowed and `reprioritize(id,
+_)` moves the first match (searching P0, then P1, then P2) to its
+original sequence position in the new level, counting even a same-level
+move; `drain_level` returns a whole level in FIFO order but does not
+update dequeue statistics; statistics count dequeues by level,
+reprioritizations, and P2 skips.
+
+Costs: `dequeue` is O(1) (each level is a `VecDeque`),
+`dequeue_urgent` O(level size), `enqueue` amortised O(1).
 
 ## Worked example
 
 Enqueue P2, then P0, then P1: dequeue order is P0, P1, P2 regardless
 of arrival order. Draining P0 by hand must not strand the P2 tile.
 
-```rust
+```text
 use plato_tile_priority::{Priority, TilePriorityQueue};
 
 let mut q = TilePriorityQueue::new();
@@ -67,6 +87,14 @@ q.enqueue("opt", "q", "a", Priority::P2, 0, "d");
 q.enqueue("rock", "q", "a", Priority::P0, 0, "d");
 assert_eq!(q.drain_level(Priority::P0).len(), 1);
 assert_eq!(q.dequeue().unwrap().id, "opt");
+
+// Regression: reprioritize out of P0 releases P2 too.
+let mut q = TilePriorityQueue::new();
+q.enqueue("opt", "q", "a", Priority::P2, 0, "d");
+q.enqueue("rock", "q", "a", Priority::P0, 0, "d");
+assert!(q.reprioritize("rock", Priority::P1));
+assert_eq!(q.dequeue().unwrap().id, "rock");
+assert_eq!(q.dequeue().unwrap().id, "opt");
 ```
 
 ## API guide
@@ -82,7 +110,7 @@ empty dequeue is `None`, unknown reprioritize id is `false`.
 ## Honest limitations
 
 - P2 starves under sustained P0/P1 arrivals; there is no aging.
-- O(n) dequeue; unsuitable as a large general-purpose priority queue.
+- `dequeue_urgent` is O(level size) (it scans the level).
 - Records are tile-shaped strings, not `plato_tile_core::Tile`;
   conversion is the caller's job.
 - Statistics undercount `drain_level` removals (documented above).
@@ -107,9 +135,9 @@ records out.
 
 ## Help improve / expand
 
-- Back each level with a `VecDeque`; invariant: identical dequeue
-  order on existing tests, O(1) `dequeue`.
-- Count `drain_level` removals in statistics behind a new field;
+- **`VecDeque` levels.** Done in 0.2.0: each level is a `VecDeque`, so
+  `dequeue` is O(1).
+- **Count `drain_level` removals in statistics** behind a new field;
   done when stats reconcile: enqueued = dequeued + drained + len.
 - A sequence where P2 is dequeued while P0 is non-empty, or stranded
   after P0 empties, falsifies the theory — submit it.
