@@ -10,6 +10,27 @@ Starvation of P2 under steady P0/P1 load is the design, not a bug.
 plato-tile-priority = "0.2.0"
 ```
 
+## Quick start
+
+```rust
+use plato_tile_priority::{Priority, TilePriorityQueue};
+
+let mut queue = TilePriorityQueue::new();
+// id, question, answer, level, urgency within the level, topic
+queue.enqueue("speedup", "Cache the chart?", "yes", Priority::P2, 0, "ui");
+queue.enqueue("leak", "Is the bilge dry?", "no", Priority::P0, 1, "safety");
+queue.enqueue("fire", "Is the engine hot?", "yes", Priority::P0, 9, "safety");
+
+// Most urgent first, within the highest level that has anything in it.
+assert_eq!(queue.dequeue_urgent().unwrap().id, "fire");
+assert_eq!(queue.dequeue_urgent().unwrap().id, "leak");
+assert_eq!(queue.dequeue_urgent().unwrap().id, "speedup");
+assert!(queue.dequeue_urgent().is_none());
+```
+
+Use `dequeue()` instead to ignore urgency and take the oldest.
+`cargo run --example work_list` shows new work arriving while the queue is being emptied.
+
 ## Why it exists
 
 In what order should tile work be done when some of it is about hazards
@@ -59,7 +80,7 @@ Other pinned semantics: duplicate ids are allowed and `reprioritize(id,
 _)` moves the first match (searching P0, then P1, then P2) to its
 original sequence position in the new level, counting even a same-level
 move; `drain_level` returns a whole level in FIFO order but does not
-update dequeue statistics; statistics count dequeues by level,
+update dequeue statistics; statistics count tiles enqueued and dequeued,
 reprioritizations, and P2 skips.
 
 Costs: `dequeue` is O(1) (each level is a `VecDeque`),
@@ -70,7 +91,7 @@ Costs: `dequeue` is O(1) (each level is a `VecDeque`),
 Enqueue P2, then P0, then P1: dequeue order is P0, P1, P2 regardless
 of arrival order. Draining P0 by hand must not strand the P2 tile.
 
-```text
+```rust
 use plato_tile_priority::{Priority, TilePriorityQueue};
 
 let mut q = TilePriorityQueue::new();
