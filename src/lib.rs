@@ -205,6 +205,11 @@ impl Default for TilePriorityQueue {
     }
 }
 
+/// Compiles and runs the README's examples as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
 #[cfg(test)]
 mod tests {
     use super::*;
